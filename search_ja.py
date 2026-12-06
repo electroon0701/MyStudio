@@ -123,6 +123,23 @@ def build_search_expression(words):
     )
 
 
+def get_source_locations(conn, source_id, fallback_path=None):
+    """同一資料の保存場所をすべて返す。旧DBでは旧パスを使用する。"""
+    exists = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='source_locations'"
+    ).fetchone()
+    if exists:
+        rows = conn.execute(
+            "SELECT relative_path FROM source_locations "
+            "WHERE source_id = ? ORDER BY relative_path",
+            (source_id,)
+        ).fetchall()
+        locations = [row[0] for row in rows if row[0]]
+        if locations:
+            return locations
+    return [fallback_path] if fallback_path else []
+
+
 def search(query, limit=DEFAULT_LIMIT, context_radius=CONTEXT_RADIUS):
     words = tokenize_query(query)
 
@@ -151,6 +168,7 @@ def search(query, limit=DEFAULT_LIMIT, context_radius=CONTEXT_RADIUS):
                     s.title,
                     s.original_filename,
                     s.relative_path,
+                    s.source_id,
                     dm.channel_id,
                     dm.message_id,
                     dm.occurred_at,
@@ -183,6 +201,7 @@ def search(query, limit=DEFAULT_LIMIT, context_radius=CONTEXT_RADIUS):
                     s.title,
                     s.original_filename,
                     s.relative_path,
+                    s.source_id,
                     NULL AS channel_id,
                     NULL AS message_id,
                     NULL AS occurred_at,
@@ -221,7 +240,8 @@ def search(query, limit=DEFAULT_LIMIT, context_radius=CONTEXT_RADIUS):
             print("------------------------------------")
             print(f"結果 {index}")
             print(f"資料名: {row['title']}")
-            print(f"ファイル: {row['relative_path']}")
+            for location in get_source_locations(conn, row["source_id"], row["relative_path"]):
+                print(f"保存場所: {location}")
             print(f"段落番号: {row['sequence_no']}")
             print(f"文章ID: {row['passage_id']}")
 

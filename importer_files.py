@@ -21,7 +21,7 @@ import pymupdf
 
 MAX_CHARS = 1200
 SUPPORTED = {".txt", ".md", ".markdown", ".docx", ".pdf"}
-TOKENIZER = dictionary.Dictionary().create()
+TOKENIZER = dictionary.Dictionary().tokenizer()
 SPLIT_MODE = tokenizer.Tokenizer.SplitMode.A
 SOURCE_TYPES = {
     ".txt": "txt", ".md": "markdown", ".markdown": "markdown",
@@ -58,18 +58,23 @@ def tokenize_text(text):
     return " ".join(words)
 
 def safe_chunks(text, limit=MAX_CHARS):
-    """文字を落とさず、改行・空白・文末を優先して分割する。"""
+    """原文を保持し、改行・空白・文末を優先して安全に分割する。"""
     if not text:
         return []
+    if limit < 1:
+        raise ValueError("分割上限は1以上で指定してください")
+
     chunks = []
     start = 0
     length = len(text)
+
     while start < length:
         end = min(start + limit, length)
+
         if end < length:
             floor = start + max(1, limit // 2)
             candidates = [
-                text.rfind("\n", floor, end),
+                text.rfind("\\n", floor, end),
                 text.rfind(" ", floor, end),
                 text.rfind("　", floor, end),
                 text.rfind("。", floor, end) + 1,
@@ -81,13 +86,22 @@ def safe_chunks(text, limit=MAX_CHARS):
             valid = [p for p in candidates if p > start]
             if valid:
                 end = max(valid)
-            # 結合文字が次チャンク先頭に孤立しないよう境界を戻す
+
             while end > start and end < length and unicodedata.combining(text[end]):
                 end -= 1
-        piece = text[start:end]
-        if piece:
-            chunks.append(piece)
+
+            # 結合文字列が分割上限を超える場合は、まとまりの終端まで含める
+            if end == start:
+                end = min(start + limit, length)
+                while end < length and unicodedata.combining(text[end]):
+                    end += 1
+
+        if end <= start:
+            raise RuntimeError("文章分割位置が進みません")
+
+        chunks.append(text[start:end])
         start = end
+
     return chunks
 
 def split_document(blocks):
@@ -191,27 +205,38 @@ def extract_file(path):
     raise ValueError(f"未対応のファイル形式です: {ext or '(拡張子なし)'}")
 
 def checked_file(path, root):
-    root = root.resolve()
-    # 解決前の各パス要素も確認し、シンボリックリンクを拒否
+    root_input = Path(root).expanduser()
+    root_absolute = Path(os.path.abspath(root_input))
+
+    # resolve()より先に、原本フォルダーまでの階層を検査
+    for part in (root_absolute, *root_absolute.parents):
+        if part.is_symlink():
+            raise ValueError(f"原本パスにシンボリックリンクがあります: {part}")
+
     candidate = Path(os.path.abspath(path))
+
     try:
-        lexical_relative = candidate.relative_to(root)
+        lexical_relative = candidate.relative_to(root_absolute)
     except ValueError:
         raise ValueError(f"原本フォルダー外のパスです: {path}")
-    current = root
-    if root.is_symlink():
-        raise ValueError("原本フォルダー自体がシンボリックリンクです")
+
+    current = root_absolute
     for part in lexical_relative.parts:
         current = current / part
         if current.is_symlink():
             raise ValueError(f"シンボリックリンクを含むパスです: {current}")
+
+    resolved_root = root_absolute.resolve(strict=True)
     resolved = candidate.resolve(strict=True)
+
     try:
-        resolved.relative_to(root)
+        resolved.relative_to(resolved_root)
     except ValueError:
         raise ValueError(f"解決後のパスが原本フォルダー外です: {path}")
+
     if not resolved.is_file():
         raise ValueError(f"通常ファイルではありません: {path}")
+
     return resolved
 
 def validate_schema(conn):
@@ -254,12 +279,11 @@ def import_one(conn, item):
     """source/location/passages/FTSを1トランザクションで登録する。"""
     relative = item["relative"]
     digest = item["hash"]
-    existing = conn.execute(
-        "SELECT source_id FROM sources WHERE source_hash=? LIMIT 1", (digest,)
-    ).fetchone()
-
     conn.execute("BEGIN IMMEDIATE")
     try:
+        existing = conn.execute(
+            "SELECT source_id FROM sources WHERE source_hash=? LIMIT 1", (digest,)
+        ).fetchone()
         if existing:
             source_id = existing[0]
             location = conn.execute("""
@@ -324,8 +348,7 @@ def discover_files(root):
             if name.startswith("."):
                 continue
             candidate = Path(directory) / name
-            if candidate.suffix.lower() in SUPPORTED:
-                found.append(candidate)
+            found.append(candidate)
     return sorted(found)
 
 def main():
@@ -335,7 +358,14 @@ def main():
                         help="画像・脚注等を含む部分抽出の可能性を明示的に許可")
     args = parser.parse_args()
 
-    root = config.ORIGINALS_DIR
+    root = Path(
+        os.path.abspath(
+            Path(os.environ.get(
+                "BLESSINGWORLD_ORIGINALS",
+                str(config.BASE_DIR / "originals")
+            )).expanduser()
+        )
+    )
     db_path = config.DATABASE_PATH
     print("===== 通常ファイル専用インポーター =====")
     print(f"モード: {args.mode}")
@@ -347,6 +377,8 @@ def main():
         raise FileNotFoundError(f"DBがありません: {db_path}")
     if config.is_production_database(db_path) or not config.is_test_database(db_path):
         raise PermissionError("テストDB以外では実行できません")
+    if root.is_symlink():
+        raise PermissionError("原本フォルダー自体がシンボリックリンクです")
     if not root.is_dir():
         raise FileNotFoundError(f"原本フォルダーがありません: {root}")
 
@@ -371,16 +403,29 @@ def main():
             print(f"検査成功: {len(prepared)} / 保留・エラー: {len(errors)}")
             return
         if args.mode == "plan":
+            planned_hashes = {}
             for item in prepared:
+                digest = item["hash"]
                 known = conn.execute(
-                    "SELECT 1 FROM sources WHERE source_hash=? LIMIT 1",
-                    (item["hash"],)
+                    "SELECT source_id FROM sources WHERE source_hash=? LIMIT 1",
+                    (digest,)
                 ).fetchone()
-                print(f"[{'既存内容' if known else '新規候補'}] {item['relative']} ({len(item['passages'])} passages)")
+
+                if known:
+                    label = "既存内容"
+                elif digest in planned_hashes:
+                    label = "同一内容・保存場所追加予定"
+                else:
+                    label = "新規候補"
+                    planned_hashes[digest] = item["relative"]
+
+                print(
+                    f"[{label}] {item['relative']} "
+                    f"({len(item['passages'])} passages)"
+                )
             print(f"計画対象: {len(prepared)} / 保留・エラー: {len(errors)}")
             print("計画のみです。DBへの書き込みはありません。")
             return
-
         if not prepared:
             print("取込対象がありません。")
             return
