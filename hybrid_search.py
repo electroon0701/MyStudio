@@ -423,105 +423,129 @@ def rank_hybrid(
     conn,
     query,
     words,
-    database_path
+    database_path,
+    eligible_passage_ids=None
 ):
     """
     意味検索とFTS5を重み付きRRFで統合する。
 
-    戻り値:
-        {
-            "ranking": [...],
-            "metadata": {...}
-        }
-
-    rankingの各要素:
-        passage_id
-        semantic_rank
-        semantic_score
-        fts_rank
-        bm25
-        rrf
+    eligible_passage_ids:
+        絞り込み対象の段落ID集合。
+        Noneの場合はStage 2-Iと同じ候補集合を使用する。
+        絞り込み時は、ベクトル候補外でもFTS5一致段落を保持する。
     """
 
     if not isinstance(query, str) or not query.strip():
-        raise HybridSearchUnavailable(
-            "検索語が空です。"
-        )
+        raise HybridSearchUnavailable("検索語が空です。")
 
     if not words:
         raise HybridSearchUnavailable(
             "形態素解析後の検索語がありません。"
         )
 
-    cache = _validate_database(
-        conn,
-        database_path
-    )
-
-    query_vector = _embed_query(query)
+    cache = _validate_database(conn, database_path)
 
     passage_ids = cache["passage_ids"]
     vectors = cache["vectors"]
-    candidate_set = cache["candidate_set"]
+    original_candidate_set = cache["candidate_set"]
 
-    # 保存済みベクトルは正規化済み。
-    # 検索語ベクトルも正規化済みなので内積をコサイン類似度として使う。
-    similarities = vectors @ query_vector
-
-    if not np.isfinite(similarities).all():
-        raise HybridSearchUnavailable(
-            "類似度計算結果に異常値があります。"
+    if eligible_passage_ids is None:
+        semantic_candidate_set = original_candidate_set
+        fts_candidate_set = original_candidate_set
+        is_filtered = False
+    else:
+        eligible_set = {
+            int(passage_id)
+            for passage_id in eligible_passage_ids
+        }
+        semantic_candidate_set = (
+            original_candidate_set.intersection(eligible_set)
         )
+        fts_candidate_set = eligible_set
+        is_filtered = True
 
-    semantic_order = np.lexsort(
-        (passage_ids, -similarities)
-    )
-
-    semantic_ids = passage_ids[semantic_order]
-
-    semantic_ranks = {
-        int(passage_id): rank
-        for rank, passage_id in enumerate(
-            semantic_ids,
-            start=1
+    # 絞り込み後のベクトル候補だけで意味順位を計算する。
+    if is_filtered:
+        semantic_mask = np.array(
+            [
+                int(passage_id) in semantic_candidate_set
+                for passage_id in passage_ids
+            ],
+            dtype=bool
         )
-    }
+        selected_ids = passage_ids[semantic_mask]
+        selected_vectors = vectors[semantic_mask]
+    else:
+        selected_ids = passage_ids
+        selected_vectors = vectors
 
-    semantic_scores = {
-        int(passage_ids[index]): float(similarities[index])
-        for index in range(len(passage_ids))
-    }
+    semantic_ranks = {}
+    semantic_scores = {}
 
+    if len(selected_ids):
+        query_vector = _embed_query(query)
+        similarities = selected_vectors @ query_vector
+
+        if not np.isfinite(similarities).all():
+            raise HybridSearchUnavailable(
+                "類似度計算結果に異常値があります。"
+            )
+
+        semantic_order = np.lexsort(
+            (selected_ids, -similarities)
+        )
+        semantic_ids = selected_ids[semantic_order]
+
+        semantic_ranks = {
+            int(passage_id): rank
+            for rank, passage_id in enumerate(
+                semantic_ids,
+                start=1
+            )
+        }
+        semantic_scores = {
+            int(selected_ids[index]): float(similarities[index])
+            for index in range(len(selected_ids))
+        }
+
+    # 絞り込み時は対象範囲全体でFTS順位を計算する。
     fts_ranks, bm25_scores = _get_fts_ranks(
         conn,
         words,
-        candidate_set
+        fts_candidate_set
     )
 
-    # 評価時と同じ重み付きRRF。
     rrf_scores = {}
 
-    for passage_id in candidate_set:
+    # 意味検索候補は従来どおり意味順位を基礎にRRF統合する。
+    for passage_id in semantic_candidate_set:
         score = (
             SEMANTIC_WEIGHT
             / (RRF_K + semantic_ranks[passage_id])
         )
 
         fts_rank = fts_ranks.get(passage_id)
-
         if fts_rank is not None and fts_rank <= FTS_DEPTH:
-            score += (
-                FTS_WEIGHT
-                / (RRF_K + fts_rank)
-            )
+            score += FTS_WEIGHT / (RRF_K + fts_rank)
 
         rrf_scores[passage_id] = score
 
+    # ベクトル候補外でも、FTS5で見つかった対象段落を保持する。
+    # 意味スコアがない段落にはFTS5分のRRFだけを付与する。
+    if is_filtered:
+        for passage_id, fts_rank in fts_ranks.items():
+            if passage_id in semantic_candidate_set:
+                continue
+            if fts_rank <= FTS_DEPTH:
+                rrf_scores[passage_id] = (
+                    FTS_WEIGHT / (RRF_K + fts_rank)
+                )
+
     ordered_ids = sorted(
-        candidate_set,
+        rrf_scores,
         key=lambda passage_id: (
             -rrf_scores[passage_id],
-            semantic_ranks[passage_id],
+            semantic_ranks.get(passage_id, 10**9),
             fts_ranks.get(passage_id, 10**9),
             passage_id,
         )
@@ -531,35 +555,50 @@ def rank_hybrid(
 
     for passage_id in ordered_ids:
         fts_rank = fts_ranks.get(passage_id)
+        has_semantic = passage_id in semantic_candidate_set
 
-        methods = ["semantic"]
-
+        methods = []
+        if has_semantic:
+            methods.append("semantic")
         if fts_rank is not None and fts_rank <= FTS_DEPTH:
             methods.append("fts5_bm25")
 
         ranking.append({
             "passage_id": passage_id,
-            "semantic_rank": semantic_ranks[passage_id],
-            "semantic_score": semantic_scores[passage_id],
+            "semantic_rank": semantic_ranks.get(passage_id),
+            "semantic_score": semantic_scores.get(passage_id),
             "fts_rank": fts_rank,
             "bm25": bm25_scores.get(passage_id),
             "rrf": rrf_scores[passage_id],
             "retrieval_methods": methods,
         })
 
+    metadata = {
+        "primary_method": "hybrid_rrf",
+        "semantic_model": MODEL_NAME,
+        "semantic_weight": SEMANTIC_WEIGHT,
+        "fts_weight": FTS_WEIGHT,
+        "rrf_k": RRF_K,
+        "fts_depth": FTS_DEPTH,
+        "candidate_count": EXPECTED_CANDIDATE_COUNT,
+        "vector_dimension": EXPECTED_DIMENSION,
+        "candidate_hash_verified": False,
+        "database_sha256": EXPECTED_DB_SHA256,
+        "fallback": False,
+    }
+
+    if is_filtered:
+        metadata.update({
+            "filtered": True,
+            "eligible_passage_count": len(fts_candidate_set),
+            "semantic_candidate_count": len(semantic_candidate_set),
+            "fts_only_result_count": sum(
+                1 for item in ranking
+                if "semantic" not in item["retrieval_methods"]
+            ),
+        })
+
     return {
         "ranking": ranking,
-        "metadata": {
-            "primary_method": "hybrid_rrf",
-            "semantic_model": MODEL_NAME,
-            "semantic_weight": SEMANTIC_WEIGHT,
-            "fts_weight": FTS_WEIGHT,
-            "rrf_k": RRF_K,
-            "fts_depth": FTS_DEPTH,
-            "candidate_count": EXPECTED_CANDIDATE_COUNT,
-            "vector_dimension": EXPECTED_DIMENSION,
-            "candidate_hash_verified": False,
-            "database_sha256": EXPECTED_DB_SHA256,
-            "fallback": False,
-        }
+        "metadata": metadata,
     }

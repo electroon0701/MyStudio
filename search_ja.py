@@ -465,13 +465,213 @@ def _validate_search_options(limit, context_radius, operator):
         raise ValueError("operatorは 'AND' または 'OR' を指定してください。")
 
 
+
+def _normalize_filter_values(value, name, value_type=str):
+    """検索フィルターを検証し、値のリストに統一する。"""
+    if value is None:
+        return []
+
+    if isinstance(value, (str, int)) and value_type is str:
+        values = [value]
+    elif isinstance(value, int) and not isinstance(value, bool):
+        values = [value]
+    elif isinstance(value, (list, tuple, set)):
+        values = list(value)
+    else:
+        raise ValueError(f"{name}は単一値またはリストで指定してください。")
+
+    normalized = []
+    for item in values:
+        if value_type is int:
+            if isinstance(item, bool):
+                raise ValueError(f"{name}には正の整数を指定してください。")
+            try:
+                converted = int(item)
+            except (TypeError, ValueError):
+                raise ValueError(f"{name}には正の整数を指定してください。")
+            if converted < 1:
+                raise ValueError(f"{name}には正の整数を指定してください。")
+        else:
+            if not isinstance(item, str) or not item.strip():
+                raise ValueError(f"{name}に空でない文字列を指定してください。")
+            converted = item.strip()
+            if name == "source_types":
+                converted = converted.lower()
+
+        if converted not in normalized:
+            normalized.append(converted)
+
+    return normalized
+
+
+def _normalize_posted_bound(value, upper=False):
+    """投稿日時境界を検証する。日付だけの終了指定は翌日未満にする。"""
+    if value is None:
+        return None, None
+
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("投稿日時はISO形式の文字列で指定してください。")
+
+    value = value.strip()
+
+    try:
+        if len(value) == 10:
+            from datetime import date, timedelta
+            parsed_date = date.fromisoformat(value)
+            if upper:
+                return (
+                    (parsed_date + timedelta(days=1)).isoformat(),
+                    "<"
+                )
+            return (parsed_date.isoformat() + " 00:00:00", ">=")
+
+        from datetime import datetime
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return (parsed.isoformat(sep=" "), "<=" if upper else ">=")
+
+    except ValueError as error:
+        raise ValueError(
+            "投稿日時は YYYY-MM-DD またはISO日時で指定してください。"
+        ) from error
+
+
+def _expand_confirmed_aliases(conn, query):
+    """検索語に含まれる確認済み別名だけを正式名称に置き換える。"""
+    if not isinstance(query, str) or not query:
+        return query, []
+
+    if not (
+        table_exists(conn, "entity_aliases")
+        and table_exists(conn, "entities")
+    ):
+        return query, []
+
+    rows = conn.execute("""
+        SELECT ea.alias, e.canonical_name
+        FROM entity_aliases AS ea
+        JOIN entities AS e
+            ON e.entity_id = ea.entity_id
+        WHERE ea.alias_status = 'confirmed'
+          AND ea.alias IS NOT NULL
+          AND ea.alias <> ''
+          AND e.canonical_name IS NOT NULL
+          AND e.canonical_name <> ''
+        ORDER BY LENGTH(ea.alias) DESC, ea.alias ASC
+    """).fetchall()
+
+    expanded = query
+    expansions = []
+
+    for row in rows:
+        alias = row["alias"]
+        canonical = row["canonical_name"]
+
+        if alias in expanded and alias != canonical:
+            expanded = expanded.replace(alias, canonical)
+            expansions.append({
+                "alias": alias,
+                "canonical_name": canonical
+            })
+
+    return expanded, expansions
+
+
+def _build_search_filters(
+    conn,
+    source_types,
+    source_ids,
+    channel_ids,
+    posted_from,
+    posted_to
+):
+    """安全なSQL条件と、ハイブリッド検索用の対象段落集合を作る。"""
+    has_discord = (
+        table_exists(conn, "discord_messages")
+        and table_exists(conn, "discord_channels")
+    )
+
+    if (channel_ids or posted_from or posted_to) and not has_discord:
+        raise ValueError(
+            "チャンネル・投稿日時フィルターにはDiscordテーブルが必要です。"
+        )
+
+    conditions = []
+    parameters = []
+
+    if source_types:
+        placeholders = ",".join("?" for _ in source_types)
+        conditions.append(f"s.source_type IN ({placeholders})")
+        parameters.extend(source_types)
+
+    if source_ids:
+        placeholders = ",".join("?" for _ in source_ids)
+        conditions.append(f"s.source_id IN ({placeholders})")
+        parameters.extend(source_ids)
+
+    if channel_ids:
+        placeholders = ",".join("?" for _ in channel_ids)
+        conditions.append(f"dm.channel_id IN ({placeholders})")
+        parameters.extend(channel_ids)
+
+    if posted_from and posted_from[0] is not None:
+        conditions.append("dm.occurred_at >= ?")
+        parameters.append(posted_from[0])
+
+    if posted_to and posted_to[0] is not None:
+        conditions.append(f"dm.occurred_at {posted_to[1]} ?")
+        parameters.append(posted_to[0])
+
+    if not (
+        source_types or source_ids or channel_ids
+        or (posted_from and posted_from[0] is not None)
+        or (posted_to and posted_to[0] is not None)
+    ):
+        return conditions, parameters, None
+
+    discord_join = (
+        """
+        LEFT JOIN discord_messages AS dm
+            ON dm.passage_id = p.passage_id
+        """
+        if has_discord
+        else ""
+    )
+
+    where_sql = (
+        "WHERE " + " AND ".join(conditions)
+        if conditions
+        else ""
+    )
+
+    rows = conn.execute(
+        f"""
+        SELECT p.passage_id
+        FROM passages AS p
+        JOIN sources AS s
+            ON s.source_id = p.source_id
+        {discord_join}
+        {where_sql}
+        """,
+        parameters
+    ).fetchall()
+
+    eligible_ids = {int(row[0]) for row in rows}
+
+    return conditions, parameters, eligible_ids
+
+
 def search_records(
     query,
     limit=DEFAULT_LIMIT,
     context_radius=CONTEXT_RADIUS,
     operator="AND",
     database_path=None,
-    search_mode="fts5"
+    search_mode="fts5",
+    source_types=None,
+    source_ids=None,
+    channel_ids=None,
+    posted_from=None,
+    posted_to=None
 ):
     """
     検索結果を構造化データとして返す。
@@ -484,6 +684,29 @@ def search_records(
         raise ValueError(
             "search_modeは 'fts5' または 'hybrid' を指定してください。"
         )
+
+    normalized_source_types = _normalize_filter_values(
+        source_types, "source_types", str
+    )
+    normalized_source_ids = _normalize_filter_values(
+        source_ids, "source_ids", int
+    )
+    normalized_channel_ids = _normalize_filter_values(
+        channel_ids, "channel_ids", str
+    )
+    normalized_posted_from = _normalize_posted_bound(
+        posted_from, upper=False
+    )
+    normalized_posted_to = _normalize_posted_bound(
+        posted_to, upper=True
+    )
+
+    if (
+        normalized_posted_from[0]
+        and normalized_posted_to[0]
+        and normalized_posted_from[0] >= normalized_posted_to[0]
+    ):
+        raise ValueError("投稿日時の開始は終了より前にしてください。")
 
     words = tokenize_query(query)
     response = {
@@ -499,15 +722,16 @@ def search_records(
             "limit": limit,
             "context_radius": context_radius,
             "score_order": "ascending_bm25",
-            "fallback": False
+            "fallback": False,
+            "filters": {
+                "source_types": normalized_source_types,
+                "source_ids": normalized_source_ids,
+                "channel_ids": normalized_channel_ids,
+                "posted_from": posted_from,
+                "posted_to": posted_to
+            }
         }
     }
-
-    if not words:
-        response["message"] = "検索できる単語がありません。"
-        return response
-
-    expression = build_search_expression(words, operator)
 
     conn = config.connect_database(
         readonly=True,
@@ -516,6 +740,31 @@ def search_records(
     conn.row_factory = sqlite3.Row
 
     try:
+        expanded_query, alias_expansions = _expand_confirmed_aliases(
+            conn, query
+        )
+        words = tokenize_query(expanded_query)
+        response["words"] = words
+        response["search_metadata"]["expanded_query"] = expanded_query
+        response["search_metadata"]["alias_expansions"] = alias_expansions
+
+        if not words:
+            response["message"] = "検索できる単語がありません。"
+            return response
+
+        expression = build_search_expression(words, operator)
+
+        filter_conditions, filter_parameters, eligible_passage_ids = (
+            _build_search_filters(
+                conn,
+                normalized_source_types,
+                normalized_source_ids,
+                normalized_channel_ids,
+                normalized_posted_from,
+                normalized_posted_to
+            )
+        )
+
         hybrid_result = None
         hybrid_fallback_reason = None
 
@@ -530,9 +779,10 @@ def search_records(
                 try:
                     hybrid_result = hybrid_engine.rank_hybrid(
                         conn,
-                        query,
+                        expanded_query,
                         words,
-                        database_path or DATABASE_PATH
+                        database_path or DATABASE_PATH,
+                        eligible_passage_ids=eligible_passage_ids
                     )
                 except hybrid_engine.HybridSearchUnavailable as error:
                     hybrid_fallback_reason = str(error)
@@ -764,6 +1014,7 @@ def search_records(
                 {discord_join}
                 {snapshot_join}
                 WHERE passages_ja_fts MATCH ?
+                {"AND " + " AND ".join(filter_conditions) if filter_conditions else ""}
                 ORDER BY
                     relevance_score ASC,
                     s.source_id ASC,
@@ -773,7 +1024,7 @@ def search_records(
             """
             rows = conn.execute(
                 sql,
-                (expression, limit)
+                (expression, *filter_parameters, limit)
             ).fetchall()
 
         results = []
@@ -972,7 +1223,12 @@ def search(
     context_radius=CONTEXT_RADIUS,
     operator="AND",
     database_path=None,
-    search_mode="fts5"
+    search_mode="fts5",
+    source_types=None,
+    source_ids=None,
+    channel_ids=None,
+    posted_from=None,
+    posted_to=None
 ):
     """従来CLIとの互換用ラッパー。"""
     response = search_records(
@@ -981,7 +1237,12 @@ def search(
         context_radius=context_radius,
         operator=operator,
         database_path=database_path,
-        search_mode=search_mode
+        search_mode=search_mode,
+        source_types=source_types,
+        source_ids=source_ids,
+        channel_ids=channel_ids,
+        posted_from=posted_from,
+        posted_to=posted_to
     )
     print_search_results(response, context_radius=context_radius)
     return response
